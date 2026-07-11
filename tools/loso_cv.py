@@ -3,22 +3,31 @@
 loso_cv.py — Team Narnia
 Leave-One-Site-Out cross-validation for honest local performance estimation.
 
-RECONCILED 2026-07-09: the local copy of this file had fallen behind every
-Kaggle dataset version actually used to produce real results (confirmed via
-grep against the real local file -- it had none of --model-family,
---calibration, --tune-hyperparams, --diagnostic-models). This version
-reconciles the most complete Kaggle snapshot seen (matching the CONFIRMED
-real features/pipeline.py signature: build_logreg_pipeline(y_train,
-calibrated, use_age_residual, calibration_ensemble, C, penalty, l1_ratio,
-max_iter)) back into the local repo, PLUS adds --penalty/--l1-ratio CLI
-passthrough (new, 2026-07-09) for the Ridge/Lasso/ElasticNet regularization
-sweep.
+Trains on two (or three) sites, evaluates on the held-out site, and rotates
+through all requested holdout configurations. Produces age-conditioned AUROC
+to match the actual challenge scoring metric.
 
-STILL MISSING, confirmed absent from every version seen so far, local or
-Kaggle: --rotate-i0002 (3-site LOSO rotation). A run using 3-site rotation
-DID happen (loso_summary.txt printed "LOSO rotation: I0006, S0001, I0002
-(3-site)") but the code that produced it hasn't surfaced in any file shared
-so far -- holdout_sites is still hardcoded to 2-site here.
+Usage:
+    python loso_cv.py --data /path/to/training_set --out ./loso_outputs
+    python loso_cv.py --data ...  --out ... --rotate-i0002     # 3-site rotation
+    python loso_cv.py --data ...  --out ... --holdout-sites I0002  # single-fold backfill
+
+RECONCILED 2026-07-09: pulled --model-family, --calibration,
+--tune-hyperparams, --diagnostic-models, and C/penalty/l1_ratio logreg
+passthrough from the most complete Kaggle snapshot seen at that date.
+
+RECONCILED 2026-07-11: added --rotate-i0002 from Kaggle Dataset
+briandillon/moody-label-check (Narnia_ML_loso_minimal_v9). That version
+produced the confirmed 2026-07-08 I0002-rotation results (I0006 0.6154 /
+S0001 0.5850 / I0002 0.7328, mean 0.6444 — see learning_log.md 2026-07-08).
+This is the first time --rotate-i0002 is tracked in version control.
+
+Note: --rotate-i0002 and --holdout-sites are complementary. --rotate-i0002
+is the exact flag used in all Kaggle notebook invocations and is the
+canonical way to reproduce logged 3-site results. --holdout-sites is for
+ad-hoc single-fold backfills (e.g. --holdout-sites I0002 runs ONLY the
+I0002 fold). Passing both is allowed; --rotate-i0002 appends I0002 to
+whatever --holdout-sites says (deduplicating if I0002 is already there).
 """
 
 import argparse
@@ -596,6 +605,15 @@ def parse_args():
                          '(2026-07-09). Ignored for other model families.'))
     p.add_argument('--l1-ratio', type=float, default=None,
                    help='Required if --penalty elasticnet. Ignored otherwise.')
+    p.add_argument('--rotate-i0002', action='store_true',
+                   help=('Add I0002 as a third rotating LOSO holdout site alongside '
+                         'I0006 and S0001. Default (flag absent): I0002 always stays '
+                         'in training, matching every prior invocation\'s behavior. '
+                         'Added 2026-07-07 on Kaggle (first tracked in version '
+                         'control 2026-07-11). I0002 grew to ~319 patients / ~52 '
+                         'positives at large scale (was ~54/~8-10 at small scale) '
+                         '— no longer clearly too small to trust as a standalone '
+                         'fold. Equivalent to --holdout-sites I0006,S0001,I0002.'))
     p.add_argument('--holdout-sites', default='I0006,S0001',
                    help=('Comma-separated list of sites to rotate as LOSO holdout. '
                          'Default "I0006,S0001" matches all prior runs (I0002 always '
@@ -603,8 +621,9 @@ def parse_args():
                          'backfills, e.g. --holdout-sites I0002 to run ONLY the '
                          'I0002-held-out fold (fast — no need to also re-run the '
                          'I0006/S0001 folds, which are unaffected by whether I0002 '
-                         'itself is ever held out). Pass "I0006,S0001,I0002" for '
-                         'full 3-site rotation.'))
+                         'itself is ever held out). For full 3-site rotation prefer '
+                         '--rotate-i0002 (canonical Kaggle flag) over passing '
+                         '"I0006,S0001,I0002" here explicitly.'))
     p.add_argument('--verbose',  action='store_true', default=True)
     return p.parse_args()
 
@@ -690,12 +709,17 @@ def main():
         print(f'\nWrote {out_dir / "loso_model_diagnostic.csv"}')
         return
 
-    # NOTE (2026-07-09): was hardcoded to ['I0006', 'S0001']. Now configurable
-    # via --holdout-sites, so a single-fold backfill (e.g. just I0002, to
-    # complete the model-family x site matrix without re-running the full
-    # 2-fold cycle) doesn't require a separate script.
+    # --rotate-i0002 (canonical Kaggle flag) appends I0002 to whatever
+    # --holdout-sites says, deduplicating if I0002 is already listed.
+    # --holdout-sites alone is for ad-hoc single-fold backfills.
     holdout_sites = [s.strip() for s in args.holdout_sites.split(',') if s.strip()]
-    print(f'  Holdout sites: {holdout_sites}')
+    if args.rotate_i0002 and 'I0002' not in holdout_sites:
+        holdout_sites.append('I0002')
+    rotation_label = (
+        'I0006, S0001, I0002 (3-site)' if 'I0002' in holdout_sites
+        else 'I0006, S0001 (I0002 always in training)'
+    )
+    print(f'  LOSO rotation: {rotation_label}  →  {holdout_sites}')
 
     print('\nStep 2: Running LOSO folds ...')
     fold_results     = []
@@ -755,6 +779,7 @@ def main():
         f'  Pipeline mode: {"Entry 4 (WITH age-residual features, 50-wide)" if use_age_residual else "Entry 3-EQUIVALENT (NO age-residual features, 48-wide)"}',
         f'  Calibration mode: {args.calibration}',
         f'  Model family: {args.model_family}',
+        f'  LOSO rotation: {rotation_label}',
     ]
     if args.model_family == 'logreg':
         lines.append(f'  Logreg C={args.C}  penalty={args.penalty or "l2 (default)"}')
