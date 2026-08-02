@@ -16,9 +16,10 @@
 #
 # requirements.txt: UNCOMMENT the torch/einops lines for this submission.
 # Bundled artifacts expected in the Docker build context:
-#   OSF-Base/                    OSF code package (osf.backbone.vit1d_cls)
-#   OSF-Base/osf_backbone.pth    backbone init + pretrained weights (341 MB)
-#   models/osf_ft_best.pt        the fine-tuned checkpoint (341 MB)
+#   OSF-Base/osf/                OSF code package (osf.backbone.vit1d_cls) — CODE ONLY
+#   models/osf_ft_best.pt        the fine-tuned checkpoint — carries the FULL
+#                                backbone, so NO osf_backbone.pth is shipped
+#                                (only this one file needs Git LFS).
 # Request GPU. Full assembly checklist: SUBMISSION_OSF_FT.md.
 #
 # Model shipped: conservative MIL fine-tune (last block + top-level norm +
@@ -39,7 +40,6 @@ from features.osf_mil import (
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _OSF_REPO   = os.environ.get('NARNIA_OSF_REPO', os.path.join(SCRIPT_DIR, 'OSF-Base'))
-_OSF_BB     = os.environ.get('NARNIA_OSF_BACKBONE', os.path.join(_OSF_REPO, 'osf_backbone.pth'))
 _FT_CKPT    = os.environ.get('NARNIA_OSF_FT', os.path.join(SCRIPT_DIR, 'models', 'osf_ft_best.pt'))
 _THRESHOLD  = float(os.environ.get('NARNIA_OSF_THRESHOLD', '0.5'))
 _MAX_EPOCHS = int(os.environ.get('NARNIA_OSF_MAX_EPOCHS', '128'))
@@ -49,7 +49,7 @@ _UNFREEZE   = int(os.environ.get('NARNIA_OSF_UNFREEZE', '1'))
 def train_model(data_folder, model_folder, verbose):
     # Ship-weights: package the offline-fine-tuned checkpoint + serving config.
     package_checkpoint(_FT_CKPT, model_folder, {
-        'osf_repo_path': _OSF_REPO, 'osf_backbone_pth': _OSF_BB,
+        'osf_repo_path': _OSF_REPO,
         'unfreeze_last_blocks': _UNFREEZE, 'threshold': _THRESHOLD,
         'max_epochs': _MAX_EPOCHS,
     })

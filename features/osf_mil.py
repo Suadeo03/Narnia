@@ -29,6 +29,15 @@ from helper_code import (
 from features.embedding_extraction import build_osf_epoch_tensor
 
 EMBED_DIM = 768
+# Baked OSF-Base vit_base construction metadata (from osf_backbone.pth's
+# 'metadata', confirmed 2026-08-02). The fine-tuned checkpoint (osf_ft.pt)
+# already carries the COMPLETE backbone state_dict (all 150 tensors), so the
+# backbone .pth is redundant in the SERVE path — its weights were loaded then
+# immediately overwritten by the ft weights. We construct the architecture from
+# these integers instead of shipping the .pth, which removes ~325 MB from the
+# submission (only osf_ft.pt needs Git LFS; no second large file, no download).
+OSF_VIT_BASE_META = dict(num_leads=12, seq_len=1920, patch_size_time=64,
+                         lead_wise=1, patch_size_ch=4)
 FINAL_NORM_STEMS = ('norm', 'fc_norm', 'ln_f', 'head_norm')
 _BLOCK_RE = re.compile(r'(?:^|\.)blocks?\.?(\d+)\.')
 
@@ -100,19 +109,30 @@ def apply_conservative_unfreeze(backbone, n_last_blocks=1, unfreeze_final_norm=T
     return unfrozen
 
 
-def load_backbone(torch, osf_repo_path, checkpoint_path):
-    """Construct vit_base from the OSF backbone .pth's metadata and load its
-    pretrained weights. Needs the OSF code package on osf_repo_path."""
+def build_backbone(torch, osf_repo_path):
+    """Construct an (uninitialised) vit_base from baked OSF_VIT_BASE_META. Needs
+    ONLY the OSF code package on osf_repo_path — NOT the backbone .pth, because
+    the fine-tuned checkpoint carries the full backbone weights and overwrites
+    these anyway. Used by the SERVE path (load_osf_mil_model)."""
     import sys
     if osf_repo_path and osf_repo_path not in sys.path:
         sys.path.insert(0, osf_repo_path)
     from osf.backbone.vit1d_cls import vit_base
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    payload = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
-    m = payload['metadata']
+    m = OSF_VIT_BASE_META
     backbone = vit_base(num_leads=m['num_leads'], seq_len=m['seq_len'],
                         patch_size=m['patch_size_time'], lead_wise=m['lead_wise'],
                         patch_size_ch=m['patch_size_ch'])
+    backbone.to(device)
+    return backbone, device
+
+
+def load_backbone(torch, osf_repo_path, checkpoint_path):
+    """Construct vit_base AND load the OSF PRETRAINED weights from the backbone
+    .pth. Used for TRAINING (tools/finetune_osf_mil.py), which must start from
+    the pretrained representation. Serving uses build_backbone instead."""
+    backbone, device = build_backbone(torch, osf_repo_path)
+    payload = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
     backbone.load_state_dict(payload['state_dict'])
     backbone.to(device)
     return backbone, device
@@ -132,8 +152,7 @@ def encode_bag(torch, backbone, x, use_fp16=True):
 def package_checkpoint(bundled_ft_ckpt, model_folder, config):
     """Ship-weights train_model: copy the offline-fine-tuned checkpoint into
     model_folder and write the config load_model needs. config must carry
-    osf_repo_path, osf_backbone_pth, unfreeze_last_blocks, threshold,
-    max_epochs."""
+    osf_repo_path, unfreeze_last_blocks, threshold, max_epochs."""
     os.makedirs(model_folder, exist_ok=True)
     if not os.path.exists(bundled_ft_ckpt):
         raise FileNotFoundError(
@@ -152,8 +171,7 @@ def load_osf_mil_model(model_folder, verbose=False):
     cfg_path = os.path.join(model_folder, 'osf_ft_config.json')
     if os.path.exists(cfg_path):
         cfg = json.load(open(cfg_path))
-    backbone, device = load_backbone(torch, cfg['osf_repo_path'],
-                                     cfg['osf_backbone_pth'])
+    backbone, device = build_backbone(torch, cfg['osf_repo_path'])
     apply_conservative_unfreeze(backbone, cfg.get('unfreeze_last_blocks', 1))
     mil = build_mil_head(torch)().to(device)
     ck = torch.load(os.path.join(model_folder, 'osf_ft.pt'),
