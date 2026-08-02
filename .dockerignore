@@ -29,11 +29,8 @@ ENV/
 *.joblib
 *.h5
 *.hdf5
-*.pt
-*.pth
 *.ckpt
 *.safetensors
-models/
 checkpoints/
 runs/
 
