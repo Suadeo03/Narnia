@@ -1,0 +1,2 @@
+/OSF-Base/osf_backbone.pth filter=lfs diff=lfs merge=lfs -text
+/models/osf_ft_best.pt filter=lfs diff=lfs merge=lfs -text
