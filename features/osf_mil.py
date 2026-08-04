@@ -179,20 +179,55 @@ def load_osf_mil_model(model_folder, verbose=False):
     backbone.load_state_dict(ck['backbone'])
     mil.load_state_dict(ck['mil'])
     backbone.eval(); mil.eval()
+    # Per-record diagnostic log (2026-08-03, post-submission-2374 troubleshooting).
+    # Written into model_folder (writable/persistent across load_model ->
+    # run_model calls within one process) so a poor scored result is
+    # diagnosable from missing_channels/approximated_channels/exception
+    # counts, not re-guessed from the aggregate metric alone. Never raises;
+    # if the file can't be opened, diagnostics are silently disabled and
+    # inference proceeds unaffected.
+    diag_log_path = os.path.join(model_folder, 'osf_diagnostics.jsonl')
+    try:
+        open(diag_log_path, 'w').close()
+    except Exception:
+        diag_log_path = None
     if verbose:
         print(f'Loaded fine-tuned OSF-MIL model (device {device}).')
     return {'backbone': backbone, 'mil': mil, 'device': device,
             'threshold': cfg.get('threshold', 0.5),
-            'max_epochs': cfg.get('max_epochs', 128)}
+            'max_epochs': cfg.get('max_epochs', 128),
+            'diag_log_path': diag_log_path}
+
+
+def _diag_append(diag_log_path, patient_id, site_id, status, **extra):
+    """Append one diagnostic line. Never raises — a diagnostics failure must
+    never affect inference or the returned prediction."""
+    if not diag_log_path:
+        return
+    try:
+        rec = {'patient_id': patient_id, 'site_id': site_id, 'status': status}
+        rec.update(extra)
+        with open(diag_log_path, 'a') as f:
+            f.write(json.dumps(rec, default=str) + '\n')
+    except Exception:
+        pass
 
 
 def run_osf_mil_record(model, record, data_folder, verbose=False):
     """Inference for one record -> (binary_output, probability_output). Never
     raises on a bad record — a single exception can fail an entire submission;
-    a failed record returns (0, 0.0) and just ranks low under AUROC."""
+    a failed record returns (0, 0.0) and just ranks low under AUROC.
+
+    Logs a per-record diagnostic line (status + montage report fields) to
+    model['diag_log_path'] if present — added 2026-08-03 after submission 2374
+    scored near-chance (0.507 age-cond AUROC) on the real validation site
+    (I0004), to make the NEXT run's failure mode (if any) diagnosable from
+    missing_channels/approximated_channels/exception counts rather than
+    re-guessed from the aggregate metric alone."""
     import torch
     backbone, mil, device = model['backbone'], model['mil'], model['device']
     threshold, max_epochs = model['threshold'], model['max_epochs']
+    diag_log_path = model.get('diag_log_path')
 
     patient_id = record[HEADERS['bids_folder']]
     site_id    = record[HEADERS['site_id']]
@@ -202,22 +237,34 @@ def run_osf_mil_record(model, record, data_folder, verbose=False):
     algo_file = os.path.join(data_folder, ALGORITHMIC_ANNOTATIONS_SUBFOLDER,
                              site_id, f'{patient_id}_ses-{session_id}_caisr_annotations.edf')
     if not (os.path.exists(phys_file) and os.path.exists(algo_file)):
+        _diag_append(diag_log_path, patient_id, site_id, 'missing_files')
         return 0, 0.0
     try:
         from helper_code import load_signal_data
         phys_data, phys_fs = load_signal_data(phys_file)
         algo_data, _ = load_signal_data(algo_file)
-        tensor, _ = build_osf_epoch_tensor(phys_data, phys_fs, algo_data,
-                                           max_epochs=max_epochs)
+        tensor, report = build_osf_epoch_tensor(phys_data, phys_fs, algo_data,
+                                                 max_epochs=max_epochs)
         del phys_data, algo_data
         if tensor is None:
+            _diag_append(diag_log_path, patient_id, site_id, 'none_tensor',
+                         missing_channels=report.get('missing_channels'),
+                         approximated_channels=report.get('approximated_channels'),
+                         implausible_channels=report.get('implausible_channels'))
             return 0, 0.0
         with torch.no_grad():
             x = torch.from_numpy(tensor[None]).float().to(device)
             logits, _ = mil(encode_bag(torch, backbone, x, use_fp16=True))
             proba = float(torch.softmax(logits, 1)[0, 1].cpu())
     except Exception as e:
+        _diag_append(diag_log_path, patient_id, site_id, 'exception', error=str(e))
         if verbose:
             print(f'  ! run_model fallback for {patient_id}: {e}')
         return 0, 0.0
+    _diag_append(diag_log_path, patient_id, site_id, 'ok',
+                 n_epochs=int(tensor.shape[0]),
+                 missing_channels=report.get('missing_channels'),
+                 approximated_channels=report.get('approximated_channels'),
+                 implausible_channels=report.get('implausible_channels'),
+                 proba=proba)
     return int(proba > threshold), proba
